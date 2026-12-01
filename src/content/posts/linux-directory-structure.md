@@ -1,17 +1,12 @@
 ---
-title: 读懂 Linux 目录结构：每个目录到底放什么
+title: 读懂 Linux 目录结构
 published: 2026-11-19T23:20:00+08:00
-description: 一份 Linux 根目录速查笔记，从 /bin 到 /sys，说清楚每个目录该放什么、不该放什么。
+description: 一份 Linux 根目录速查笔记。
 tags:
   - Linux
   - 学习笔记
 category: 学习笔记
 ---
-
-刚接触 Linux 时，最困惑的就是根目录下那一堆名字：`/bin`、`/sbin`、`/etc`、`/var`、`/proc`……到底谁放程序、谁放配置、谁放数据？
-
-这份笔记按「存放内容」把它们分了几组，方便随时回查。
-
 ## 先记住一个标准：FHS
 
 Linux 的目录布局基本遵循 **FHS（Filesystem Hierarchy Standard，文件系统层次标准）**。它规定每个目录的用途，好处是程序在任何发行版上都能找到该找的东西。
