@@ -1,5 +1,5 @@
 ---
-title: 远程连接排障与 Linux 基本使用指南（第一天）
+title: 远程连接排障与 Linux 基本使用指南
 published: 2026-11-28T21:00:00+08:00
 description: 远程连接排错三步曲，以及 Linux 命令行基础、常用快捷键和关机重启命令的学习笔记。
 tags:
