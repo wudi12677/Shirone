@@ -12,7 +12,7 @@
 
 .EXAMPLE
     .\push.ps1 -All
-    提交所有改动（自动排除构建产物 src/generated、dist、.astro）。
+    提交所有改动（自动排除构建产物 src/generated）。
 
 .EXAMPLE
     .\push.ps1 -Proxy http://127.0.0.1:7897
@@ -25,10 +25,21 @@ param(
     [string]$Branch = "main"
 )
 
-$ErrorActionPreference = "Stop"
+# 原生命令（git）把进度写到 stderr，Stop 会导致脚本提前中断，这里保持 Continue
+$ErrorActionPreference = "Continue"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 Set-Location -LiteralPath $PSScriptRoot
+
+# git 把进度写 stderr，直接 2>&1 会被 PowerShell 包成红色 ErrorRecord，
+# 这里统一捕获后按普通文本输出，并返回真实退出码
+function Invoke-Git {
+    param([string[]]$GitArgs)
+    $output = & git @GitArgs 2>&1
+    $code = $LASTEXITCODE
+    foreach ($line in $output) { Write-Host $line }
+    return $code
+}
 
 # 上次异常退出可能留下锁文件，直接清掉
 $lock = Join-Path $PSScriptRoot ".git\index.lock"
@@ -43,25 +54,30 @@ if (-not $Message) {
 
 Write-Host "==> 暂存改动" -ForegroundColor Cyan
 if ($All) {
-    git add -A -- . ":(exclude)src/generated" ":(exclude)dist" ":(exclude).astro"
+    Invoke-Git @("add", "-A", "--", ".", ":(exclude)src/generated") | Out-Null
 } else {
-    git add -A -- src/content public
+    Invoke-Git @("add", "-A", "--", "src/content", "public") | Out-Null
 }
 
-$staged = git diff --cached --name-only
-if (-not $staged) {
-    Write-Host "没有需要提交的改动，已是最新。" -ForegroundColor Yellow
-    exit 0
-}
-
-Write-Host $staged
-Write-Host ""
-
-Write-Host "==> 提交：$Message" -ForegroundColor Cyan
-git commit -m $Message
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "提交失败，已中止。" -ForegroundColor Red
-    exit 1
+$staged = @(git diff --cached --name-only)
+if ($staged.Count -gt 0) {
+    Write-Host ($staged -join "`n")
+    Write-Host ""
+    Write-Host "==> 提交：$Message" -ForegroundColor Cyan
+    $code = Invoke-Git @("commit", "-m", $Message)
+    if ($code -ne 0) {
+        Write-Host "提交失败，已中止。" -ForegroundColor Red
+        exit 1
+    }
+} else {
+    # 没有新改动，但可能存在上次推送失败的提交，继续尝试推送
+    $ahead = @(git rev-list --count "origin/$Branch..HEAD")
+    if ($ahead.Count -gt 0 -and [int]$ahead[0] -gt 0) {
+        Write-Host "没有新改动，但有 $($ahead[0]) 个提交尚未推送。" -ForegroundColor Yellow
+    } else {
+        Write-Host "没有需要提交的改动，已是最新。" -ForegroundColor Yellow
+        exit 0
+    }
 }
 
 Write-Host ""
@@ -69,19 +85,23 @@ Write-Host "==> 推送到 origin/$Branch" -ForegroundColor Cyan
 $env:GIT_TERMINAL_PROMPT = "0"
 $env:GCM_INTERACTIVE = "never"
 
-git push origin $Branch 2>&1 | Out-Host
-if ($LASTEXITCODE -ne 0) {
+$code = Invoke-Git @("push", "origin", $Branch)
+if ($code -ne 0) {
     Write-Host "直连失败，改用代理 $Proxy 重试..." -ForegroundColor DarkYellow
-    git -c "http.proxy=$Proxy" -c "https.proxy=$Proxy" `
-        -c "http.sslBackend=openssl" -c "http.version=HTTP/1.1" `
-        push origin $Branch 2>&1 | Out-Host
-    if ($LASTEXITCODE -ne 0) {
+    $code = Invoke-Git @(
+        "-c", "http.proxy=$Proxy",
+        "-c", "https.proxy=$Proxy",
+        "-c", "http.sslBackend=openssl",
+        "-c", "http.version=HTTP/1.1",
+        "push", "origin", $Branch
+    )
+    if ($code -ne 0) {
         Write-Host "推送失败：请检查网络或代理端口（当前 $Proxy）。" -ForegroundColor Red
         exit 1
     }
 }
 
 Write-Host ""
-git log "$Branch" -1 --oneline
+Invoke-Git @("log", "-1", "--oneline") | Out-Null
 Write-Host "推送完成，Vercel 将在 1~2 分钟内自动部署：" -ForegroundColor Green
 Write-Host "  https://shirone-five.vercel.app/" -ForegroundColor Green
