@@ -5,8 +5,8 @@
  * 均使用统一画布（402x900）的分层立绘（头、躯干、双臂、双腿），关节支点固定，
  * 由骨架式动画分别驱动。表情特写裁剪为完整的透明头部（含头发，不含衣领），
  * 以眼睛中点为锚点整颗替换/覆盖头部，避免局部脸贴片错位与色差。
- * 默认待在页面左侧栏内观看，始终可见；闲置一段时间后会走到侧栏内缘
- * 探出半个身子张望用户，鼠标/键盘活动后回到侧栏内继续观看。
+ * 默认站在页面左侧栏内观看；鼠标静止达到 idleDelayMs 后会按 x 轴距离跑到
+ * 较近的屏幕左/右缘躲起来探头偷看，鼠标/键盘重新活动后再小跑回躲藏前的位置站好。
  * 物理部分不依赖任何第三方库：抓取点弹簧 + 角度弹簧负责提起与摆动，
  * 切片形变与二次运动负责衣物/裙摆的拖拽真实感，Verlet 链条绘制动态领结飘带。
  */
@@ -35,7 +35,6 @@ export interface PetEngine {
 type FaceKey = "angry" | "happy" | "love" | "panic" | "sleepy";
 type Mode =
 	| "watch"
-	| "peek"
 	| "hidePeek"
 	| "runHome"
 	| "grabbed"
@@ -68,15 +67,8 @@ const HOVER_PAD = 26;
 const GRAB_STUN_MS = 200;
 /** 落地后踉跄、喘气、整理衣服的总时长（秒）。 */
 const STAGGER_DURATION = 1.5;
-/** 回到侧栏后停顿多久再探头张望（毫秒）。 */
-const PEEK_SETTLE_MS = 1700;
 /** 表情切换时的轻微弹跳时长（秒）；始终不透明覆盖，避免双重脸闪烁。 */
 const HEAD_POP_DURATION = 0.16;
-/** 鼠标快速划过时，跑到屏幕左缘探出半个身子躲藏：停留/冷却时长（毫秒）。 */
-const HIDE_PEEK_MS = 2300;
-const HIDE_COOLDOWN_MS = 4600;
-/** 触发“害羞躲藏”的鼠标速度阈值（像素/秒）与单次位移范围，过滤瞬移/抖动脉冲。 */
-const HIDE_SWIPE_SPEED = 1200;
 
 /**
  * 分层立绘的统一画布尺寸与关节支点（源坐标）。
@@ -180,14 +172,11 @@ export function createPetEngine(
 
 	let mode: Mode = "watch";
 	let lastActivity = performance.now();
-	let sidebarHomeX = 0;
-	let sidebarPeekX = 0;
-	let peekReadyAt = 0;
-	let nextHomeCheck = 0;
 	let watchSettleStart = 0;
-	let hideStart = 0;
-	let hideUntil = 0;
-	let hideCooldownUntil = 0;
+	// 躲藏方向：按角色当前位置到左右屏幕边缘的距离取较近的一侧
+	let hideDir: -1 | 1 = -1;
+	// 躲藏前站立的位置：出来时回到原地，而不是固定回侧栏
+	let hideOriginX = 0;
 
 	const body = {
 		x: 0,
@@ -299,14 +288,12 @@ export function createPetEngine(
 		return (body.pose === "grabbed" ? Wg : Wn) / 2;
 	}
 
-	/** 侧栏内的观看位置 home 与探头位置 peek。 */
-	function computeSidebarAnchors(): { home: number; peek: number } {
+	/** 默认站立观看位置：桌面端落在左侧栏内，窄屏回退到左下角。 */
+	function computeSidebarHomeX(): number {
 		const sidebar = document.querySelector<HTMLElement>("#sidebar");
 		let home = Math.max(viewportW * 0.085, 64 * scaleFactor);
-		let peek = -1;
 		if (sidebar && viewportW >= 1024) {
 			const rect = sidebar.getBoundingClientRect();
-			// 桌面端左侧栏：观看落在列内，探头时靠到列右缘并探出半个身子
 			if (
 				rect.width > 100 &&
 				rect.height > 60 &&
@@ -314,15 +301,9 @@ export function createPetEngine(
 				rect.width <= 420
 			) {
 				home = rect.left + rect.width * 0.5;
-				peek = rect.right - Wn * 0.16;
 			}
 		}
-		// 窄屏/无侧栏布局：从屏幕左缘探头张望
-		if (peek < 0) peek = Wn * 0.42;
-		return {
-			home: clamp(home, Wn / 2 + 8, viewportW - Wn / 2 - 8),
-			peek: clamp(peek, Wn * 0.25, viewportW - Wn / 2 - 4),
-		};
+		return clamp(home, Wn / 2 + 8, viewportW - Wn / 2 - 8);
 	}
 
 	function isPointerNear(px: number, py: number): boolean {
@@ -340,17 +321,17 @@ export function createPetEngine(
 	}
 
 	function canInteractWithPointer(): boolean {
-		return (
-			mode === "watch" ||
-			mode === "peek" ||
-			mode === "hidePeek" ||
-			mode === "grabbed"
-		);
+		return mode === "watch" || mode === "hidePeek" || mode === "grabbed";
 	}
 
-	/** 躲藏探头位置：贴着屏幕左缘，只探出右半身/半张脸偷看。 */
+	/** 躲藏探头位置：贴着较近一侧的屏幕边缘，只探出靠页面内侧的半身/半张脸偷看。 */
 	function hidePeekX(): number {
-		return Wn * 0.05;
+		return hideDir < 0 ? Wn * 0.05 : viewportW - Wn * 0.05;
+	}
+
+	/** 躲藏时的探头倾角：朝页面内侧歪头。 */
+	function hidePeekLean(): number {
+		return hideDir < 0 ? 0.1 : -0.1;
 	}
 
 	/**
@@ -374,14 +355,12 @@ export function createPetEngine(
 			if (t < 1.12) return "sleepy";
 			return null;
 		}
-		if (mode === "watch" || mode === "peek" || mode === "hidePeek") {
+		if (mode === "watch" || mode === "hidePeek") {
 			if (now < patLoveUntil) return "love";
 			if (hoverTime > 0.28) {
 				// 悬停初期开心，持续悬停后稳定为爱心，不再周期来回切换
 				return hoverTime < 1.35 ? "happy" : "love";
 			}
-			// 被快速划过的鼠标吓到，躲起来时先慌张一下
-			if (mode === "hidePeek" && now - hideStart < 420) return "panic";
 			return null;
 		}
 		return null;
@@ -584,17 +563,14 @@ export function createPetEngine(
 		body.y = groundY - H / 2;
 		body.squashVel += 1.5;
 		hoverTime = 0;
-		peekReadyAt = now + PEEK_SETTLE_MS;
 		watchSettleStart = settle ? now : 0;
 	}
 
-	/** 从当前位置跑进侧栏（闲置归位/探头被惊动返回）。 */
+	/** 从躲藏处小跑回躲藏前站立的位置。 */
 	function startRunHome(now: number): void {
-		const anchors = computeSidebarAnchors();
-		sidebarHomeX = anchors.home;
-		sidebarPeekX = anchors.peek;
+		const targetX = clamp(hideOriginX, Wn * 0.5 + 8, viewportW - Wn * 0.5 - 8);
 		if (reducedMotion) {
-			standX = sidebarHomeX;
+			standX = targetX;
 			body.x = standX;
 			enterWatch(now);
 			return;
@@ -602,7 +578,7 @@ export function createPetEngine(
 		mode = "runHome";
 		runPhase = 0;
 		body.pose = "neutral";
-		standX = sidebarHomeX;
+		standX = targetX;
 		body.y = groundY - H / 2;
 		body.angle = 0;
 		body.angVel = 0;
@@ -611,34 +587,11 @@ export function createPetEngine(
 		hoverTime = 0;
 	}
 
-	/** 闲置时从侧栏内走到内缘，探出半个身子张望用户。 */
-	function startPeek(): void {
-		const anchors = computeSidebarAnchors();
-		sidebarHomeX = anchors.home;
-		sidebarPeekX = anchors.peek;
-		mode = "peek";
-		runPhase = 0;
-		body.pose = "neutral";
-		body.angVel = 0;
-		body.vx = 0;
-		body.vy = 0;
-		hoverTime = 0;
-		if (reducedMotion) {
-			body.x = sidebarPeekX;
-			body.angle = 0.075;
-			body.y = groundY - H / 2;
-		}
-	}
-
-	/** 鼠标快速划过时的害羞躲藏：跑到屏幕左缘，只探出右半身偷看。 */
-	function startHidePeek(now: number): void {
-		const anchors = computeSidebarAnchors();
-		sidebarHomeX = anchors.home;
-		sidebarPeekX = anchors.peek;
+	/** 鼠标静止闲置后躲藏：记录当前站位，按 x 轴距离选择较近的屏幕左/右缘探出半身偷看。 */
+	function startHidePeek(): void {
+		hideOriginX = clamp(standX, Wn * 0.5 + 8, viewportW - Wn * 0.5 - 8);
+		hideDir = body.x <= viewportW - body.x ? -1 : 1;
 		mode = "hidePeek";
-		hideStart = now;
-		hideUntil = now + HIDE_PEEK_MS;
-		hideCooldownUntil = now + HIDE_COOLDOWN_MS;
 		runPhase = 0;
 		body.pose = "neutral";
 		body.angVel = 0;
@@ -648,14 +601,14 @@ export function createPetEngine(
 		body.squashVel += 1.2;
 		if (reducedMotion) {
 			body.x = hidePeekX();
-			body.angle = 0.1;
+			body.angle = hidePeekLean();
 			body.y = groundY - H / 2;
 		}
 	}
 
 	// ---------------------------------------------------------------- 抓取
 	function startGrab(e: PointerEvent, now: number): boolean {
-		if (mode !== "watch" && mode !== "peek" && mode !== "hidePeek") {
+		if (mode !== "watch" && mode !== "hidePeek") {
 			return false;
 		}
 		if (!isPointerNear(e.clientX, e.clientY)) return false;
@@ -812,44 +765,6 @@ export function createPetEngine(
 				body.angVel = 0;
 				break;
 			}
-			case "peek": {
-				body.pose = "neutral";
-				body.vx = 0;
-				body.vy = 0;
-				body.angVel = 0;
-				const target = sidebarPeekX;
-				const dx = target - body.x;
-				const dist = Math.abs(dx);
-				if (dist > 1.5) {
-					if (reducedMotion) {
-						body.x = target;
-						body.angle = 0.075;
-						body.y = groundY - H / 2;
-						break;
-					}
-					// 从侧栏内走向内缘
-					const dir = Math.sign(dx) || 1;
-					const speed = Math.min(330 * scaleFactor, 85 + dist * 4.6);
-					const step = dir * speed * dt;
-					body.x = Math.abs(step) >= dist ? target : body.x + step;
-					runPhase += dt * (9 + speed * 0.012);
-					body.angle = dir * 0.055 + Math.sin(runPhase) * 0.018;
-					body.y =
-						groundY -
-						H / 2 -
-						Math.abs(Math.sin(runPhase * 0.85)) * 4.6 * scaleFactor;
-				} else {
-					// 停在侧栏内缘，探出身子慢慢张望
-					body.x = target;
-					runPhase = 0;
-					const lean = reducedMotion
-						? 0.08
-						: 0.085 + Math.sin(now / 2400) * 0.02;
-					body.angle += (lean - body.angle) * (1 - Math.exp(-6 * dt));
-					body.y = groundY - H / 2;
-				}
-				break;
-			}
 			case "hidePeek": {
 				body.pose = "neutral";
 				body.vx = 0;
@@ -861,11 +776,11 @@ export function createPetEngine(
 				if (dist > 1.5) {
 					if (reducedMotion) {
 						body.x = target;
-						body.angle = 0.1;
+						body.angle = hidePeekLean();
 						body.y = groundY - H / 2;
 						break;
 					}
-					// 一溜小跑躲到屏幕左缘
+					// 一溜小跑躲到较近一侧的屏幕边缘
 					const dir = Math.sign(dx) || 1;
 					const speed = Math.min(560 * scaleFactor, 150 + dist * 5.4);
 					const step = dir * speed * dt;
@@ -877,15 +792,15 @@ export function createPetEngine(
 						H / 2 -
 						Math.abs(Math.sin(runPhase * 0.85)) * 5 * scaleFactor;
 				} else {
-					// 贴着左缘探出半身，害羞地歪头偷看
+					// 贴着边缘探出半身，朝页面内侧害羞地歪头偷看
 					body.x = target;
 					runPhase = 0;
-					const lean = reducedMotion ? 0.1 : 0.1 + Math.sin(now / 1500) * 0.022;
+					const side = hideDir < 0 ? 1 : -1;
+					const lean = reducedMotion
+						? side * 0.1
+						: side * (0.1 + Math.sin(now / 1500) * 0.022);
 					body.angle += (lean - body.angle) * (1 - Math.exp(-8 * dt));
 					body.y = groundY - H / 2;
-				}
-				if (now >= hideUntil) {
-					startRunHome(now);
 				}
 				break;
 			}
@@ -893,7 +808,7 @@ export function createPetEngine(
 				body.pose = "neutral";
 				const dir = Math.sign(standX - body.x) || 1;
 				const dist = Math.abs(standX - body.x);
-				const speed = Math.min(320 * scaleFactor, 90 + dist * 4.5);
+				const speed = Math.min(520 * scaleFactor, 100 + dist * 4.2);
 				body.x += dir * speed * dt;
 				runPhase += dt * (9 + speed * 0.012);
 				body.angle = dir * 0.055 + Math.sin(runPhase) * 0.018;
@@ -1164,46 +1079,20 @@ export function createPetEngine(
 			canInteractWithPointer() &&
 			isPointerNear(pointer.x, pointer.y);
 
-		// 侧栏观看/探头/躲藏探头时鼠标靠近：开心 → 长时间悬停稳定为爱心
-		if (
-			(mode === "watch" || mode === "peek" || mode === "hidePeek") &&
-			nearPet &&
-			!pointer.down
-		) {
+		// 站立观看/躲藏探头时鼠标靠近：开心 → 长时间悬停稳定为爱心
+		if ((mode === "watch" || mode === "hidePeek") && nearPet && !pointer.down) {
 			hoverTime += dt;
-			// 躲藏时被找到就多探头停留一会儿，陪用户互动
-			if (mode === "hidePeek") hideUntil = now + 900;
 		} else {
 			hoverTime = 0;
 		}
 
-		// 侧栏位置可能随布局变化，观看/探头时低频校准锚点
-		if ((mode === "watch" || mode === "peek") && now >= nextHomeCheck) {
-			nextHomeCheck = now + 1200;
-			const anchors = computeSidebarAnchors();
-			sidebarHomeX = anchors.home;
-			sidebarPeekX = anchors.peek;
-			if (mode === "watch" && Math.abs(standX - anchors.home) < 48) {
-				standX = anchors.home;
-			}
-		}
-
-		// 闲置行为：
-		// 1) 不在侧栏 → 自动跑回侧栏继续观看；
-		// 2) 已在侧栏且仍闲置 → 走到内缘探头张望用户（始终可见，不躲藏）
+		// 鼠标静止闲置达到 idleDelayMs（默认 2 分钟）后才躲起来
 		if (
 			mode === "watch" &&
 			!pointer.down &&
 			now - lastActivity >= options.idleDelayMs
 		) {
-			const anchors = computeSidebarAnchors();
-			sidebarHomeX = anchors.home;
-			sidebarPeekX = anchors.peek;
-			if (Math.abs(body.x - sidebarHomeX) > 6) {
-				startRunHome(now);
-			} else if (now >= peekReadyAt && !nearPet) {
-				startPeek();
-			}
+			startHidePeek();
 		}
 
 		updateMode(now, dt);
@@ -1313,29 +1202,23 @@ export function createPetEngine(
 		const drawH = H;
 		const drawW = H * NEUTRAL_RATIO;
 		const k = drawH / LAYER_H;
-		const count = 18;
-		const sliceH = drawH / count;
-		const peekMoving = mode === "peek" && Math.abs(body.x - sidebarPeekX) > 1.5;
 		const hideMoving =
 			mode === "hidePeek" && Math.abs(body.x - hidePeekX()) > 1.5;
-		const running = mode === "runHome" || peekMoving || hideMoving;
+		const running = mode === "runHome" || hideMoving;
 		let bob = 0;
 		let idleAngle = 0;
 		let stride = 0;
 		if (!reducedMotion) {
 			if (mode === "watch") {
-				// 侧栏观看：轻微呼吸起伏 + 缓慢左右张望的重心摆动
+				// 侧栏站立观看：轻微呼吸起伏 + 缓慢左右张望的重心摆动
 				bob = Math.sin(now / 1650) * 0.9 * scaleFactor;
 				idleAngle = Math.sin(now / 2900) * 0.006;
-			} else if (mode === "peek" && !peekMoving) {
-				// 探头张望：呼吸 + 轻微左右观察
-				bob = Math.sin(now / 1750) * 0.75 * scaleFactor;
-				idleAngle = Math.sin(now / 2500) * 0.007;
 			} else if (mode === "hidePeek" && !hideMoving) {
-				// 躲在左缘偷看：轻轻呼吸与小幅探头
+				// 躲在屏幕左/右缘偷看：轻轻呼吸与小幅探头
 				bob = Math.sin(now / 1400) * 0.7 * scaleFactor;
 				idleAngle = Math.sin(now / 1900) * 0.008;
 			} else if (running) {
+				// 小跑：整图连贯绘制，仅做轻微挤压拉伸与重心起伏
 				stride = Math.sin(runPhase * 2) * 0.018;
 			}
 		}
@@ -1363,37 +1246,8 @@ export function createPetEngine(
 			ctx.scale(scaleX, scaleY);
 			ctx.translate(0, -drawH / 2);
 		}
-		const motion = running;
-		const sway = reducedMotion ? 0 : motion ? 1.1 : 0.4;
-		const speed = running ? 620 * scaleFactor : Math.hypot(body.vx, body.vy);
-		for (let i = 0; i < count; i++) {
-			const t = (i + 0.5) / count;
-			let dx = body.sag * sway * t ** 1.6;
-			// 裙摆与衣角随呼吸/奔跑轻轻飘动
-			if (!reducedMotion && t > 0.44 && t < 0.8) {
-				const clothBoost = motion ? 1.5 : 1;
-				dx *= clothBoost;
-				const amp = (motion ? 2.2 : 0.45) * scaleFactor;
-				dx +=
-					Math.sin(now * 0.0085 + t * 9) *
-					amp *
-					(0.35 + Math.min(1, speed / 620));
-			}
-			const dy = -drawH / 2 + i * sliceH;
-			const sy = (img.naturalHeight * i) / count;
-			const sh = img.naturalHeight / count;
-			ctx.drawImage(
-				img,
-				0,
-				sy,
-				img.naturalWidth,
-				sh,
-				-drawW / 2 + dx,
-				dy,
-				drawW,
-				sliceH + 0.65,
-			);
-		}
+		// 整张连续绘制，避免切片错位造成身体分裂/裂缝感
+		ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
 		// 整颗表情头部以瞳孔中点为锚点不透明覆盖，按原头发幅宽度 286 匹配比例
 		if (exprKey) {
 			const headImg = isReady(HEAD_IMAGE_KEY[exprKey]);
@@ -1654,23 +1508,20 @@ export function createPetEngine(
 		Wn = H * NEUTRAL_RATIO;
 		Wg = H * GRABBED_RATIO;
 		groundY = viewportH - GROUND_INSET;
-		const anchors = computeSidebarAnchors();
-		sidebarHomeX = anchors.home;
-		sidebarPeekX = anchors.peek;
+		const home = computeSidebarHomeX();
 		if (!metricsReady) {
-			standX = anchors.home;
+			standX = home;
 			body.x = standX;
 			body.y = groundY - H / 2;
 			metricsReady = true;
 		} else if (mode === "watch") {
-			standX = anchors.home;
-			body.x = clamp(body.x, Wn * 0.5 + 8, viewportW - Wn * 0.5 - 8);
-			body.y = groundY - H / 2;
-		} else if (mode === "peek") {
-			body.x = clamp(body.x, Wn * 0.25, viewportW - Wn * 0.5 - 4);
+			const minX = Wn * 0.5 + 8;
+			const maxX = viewportW - Wn * 0.5 - 8;
+			standX = clamp(standX, minX, maxX);
+			body.x = clamp(body.x, minX, maxX);
 			body.y = groundY - H / 2;
 		} else if (mode === "runHome") {
-			standX = anchors.home;
+			standX = clamp(hideOriginX, Wn * 0.5 + 8, viewportW - Wn * 0.5 - 8);
 		} else if (mode === "hidePeek") {
 			body.y = groundY - H / 2;
 		} else if (prevGround) {
@@ -1702,33 +1553,16 @@ export function createPetEngine(
 		const moved = Math.hypot(dx, dy);
 		if (moved > 0.4) pointer.lastMoveT = now;
 		pointer.inside = true;
-		const swipe =
-			moved >= 10 &&
-			moved <= 220 &&
-			dt >= 0.005 &&
-			dt < 0.2 &&
-			moved / dt >= HIDE_SWIPE_SPEED;
 		if (mode === "grabbed") {
 			grabMoved += moved;
 			trackShake(now);
 		} else if (
-			swipe &&
-			now >= hideCooldownUntil &&
-			(mode === "watch" || mode === "peek" || mode === "hidePeek")
-		) {
-			// 鼠标快速划过：害羞地跑到左缘躲起来探头偷看
-			if (mode === "hidePeek") {
-				hideUntil = now + HIDE_PEEK_MS;
-				hideCooldownUntil = now + HIDE_COOLDOWN_MS;
-			} else {
-				startHidePeek(now);
-			}
-		} else if (
 			moved > 0.4 &&
-			mode === "peek" &&
+			mode === "hidePeek" &&
+			!pointer.down &&
 			!isPointerNear(e.clientX, e.clientY)
 		) {
-			// 探头时鼠标在别处活动：回到侧栏内观看（始终可见，不躲藏）
+			// 鼠标重新活动且不在躲藏点附近：结束躲藏，小跑回躲藏前的位置站好
 			startRunHome(now);
 		}
 		noteActivity(now);
@@ -1787,7 +1621,7 @@ export function createPetEngine(
 
 	function onKeyOrScroll(): void {
 		const now = performance.now();
-		if (mode === "peek" && !pointer.down) {
+		if (mode === "hidePeek" && !pointer.down) {
 			startRunHome(now);
 		}
 		noteActivity(now);
@@ -1807,20 +1641,12 @@ export function createPetEngine(
 			document.documentElement.classList.contains("motion-reduced");
 		if (reducedMotion) {
 			if (mode === "runHome") {
-				const anchors = computeSidebarAnchors();
-				standX = anchors.home;
-				sidebarHomeX = anchors.home;
-				sidebarPeekX = anchors.peek;
+				standX = clamp(hideOriginX, Wn * 0.5 + 8, viewportW - Wn * 0.5 - 8);
 				body.x = standX;
 				enterWatch(performance.now());
-			} else if (mode === "peek") {
-				sidebarPeekX = computeSidebarAnchors().peek;
-				body.x = sidebarPeekX;
-				body.angle = 0.08;
-				body.y = groundY - H / 2;
 			} else if (mode === "hidePeek") {
 				body.x = hidePeekX();
-				body.angle = 0.1;
+				body.angle = hidePeekLean();
 				body.y = groundY - H / 2;
 			}
 		}
