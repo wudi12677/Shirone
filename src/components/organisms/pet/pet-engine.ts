@@ -1496,13 +1496,25 @@ export function createPetEngine(
 	}
 
 	// ---------------------------------------------------------------- 尺寸
+	/**
+	 * 响应式缩放：桌面保持用户配置比例；窄屏或矮屏按视口宽高同步缩小，
+	 * 避免手机上角色相对屏幕过大、横屏时被裁切。
+	 */
+	function computeScaleFactor(): number {
+		const base = clamp(options.scale, 0.5, 1.6);
+		if (viewportW >= 768 && viewportH >= 560) return base;
+		const widthFit = clamp(viewportW / 640, 0.42, 0.82);
+		const heightFit = clamp(viewportH / 1000, 0.42, 0.82);
+		return base * Math.min(widthFit, heightFit);
+	}
+
 	function recomputeMetrics(): void {
 		viewportW = window.innerWidth;
 		viewportH = window.innerHeight;
 		dpr = Math.min(window.devicePixelRatio || 1, 2);
 		canvas.width = Math.max(1, Math.round(viewportW * dpr));
 		canvas.height = Math.max(1, Math.round(viewportH * dpr));
-		scaleFactor = clamp(options.scale, 0.5, 1.6) * (viewportW < 768 ? 0.82 : 1);
+		scaleFactor = computeScaleFactor();
 		const prevGround = groundY;
 		H = SPRITE_HEIGHT * scaleFactor;
 		Wn = H * NEUTRAL_RATIO;
@@ -1523,6 +1535,8 @@ export function createPetEngine(
 		} else if (mode === "runHome") {
 			standX = clamp(hideOriginX, Wn * 0.5 + 8, viewportW - Wn * 0.5 - 8);
 		} else if (mode === "hidePeek") {
+			// 旋转屏幕/视口变化后重新贴合对应边缘
+			body.x = hidePeekX();
 			body.y = groundY - H / 2;
 		} else if (prevGround) {
 			body.y += groundY - prevGround;
