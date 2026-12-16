@@ -8,6 +8,7 @@ import { createDefaultSchemeStyle } from "@utils/theme-utils";
 import { pathsEqual, toAbsoluteUrl, url } from "@utils/url-utils";
 import {
 	expressiveCodeConfig,
+	petConfig,
 	profileConfig,
 	resolvedFontOptions,
 	resolveTextureOptions,
@@ -114,6 +115,9 @@ const siteLang = lang.replace("_", "-");
 const fontRoleStyle = createFontRoleStyle(resolvedFontOptions);
 const configuredFontRoles = getConfiguredFontRoles(resolvedFontOptions);
 const defaultSchemeStyle = createDefaultSchemeStyle();
+const PetMount = petConfig.enable
+	? (await import("@components/organisms/pet/PetMount.astro")).default
+	: null;
 ---
 
 <!DOCTYPE html>
@@ -244,6 +248,7 @@ const defaultSchemeStyle = createDefaultSchemeStyle();
 			></div>
 		)}
 		<Snackbar client:only="svelte"></Snackbar>
+		{PetMount && <PetMount />}
 		<slot />
 		<div id="page-height-extend" class="hidden h-[300vh]"></div>
 	</body>

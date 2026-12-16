@@ -86,6 +86,7 @@ export const CONFIG_DOMAINS = Object.freeze([
 		module: "@/types/contextMenuConfig",
 	},
 	{ key: "fab", file: "fab", type: "FabConfig", module: "@/types/fabConfig" },
+	{ key: "pet", file: "pet", type: "PetConfig", module: "@/types/petConfig" },
 	{
 		key: "sidebar",
 		file: "sidebar",

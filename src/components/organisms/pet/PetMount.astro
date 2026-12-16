@@ -1,0 +1,12 @@
+---
+import DesktopPet from "@components/organisms/pet/DesktopPet.svelte";
+import { petConfig } from "@/config";
+---
+
+{petConfig.enable && (
+	<DesktopPet
+		client:only="svelte"
+		idleDelayMs={petConfig.idleDelayMs}
+		scale={petConfig.scale}
+	/>
+)}
